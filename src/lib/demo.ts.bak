@@ -1,0 +1,769 @@
+import { and, eq } from "drizzle-orm";
+import { db, dbReady } from "@/db";
+import {
+  activityLogs,
+  cashSessions,
+  clients,
+  memberships,
+  organizations,
+  products,
+  treasuryAccounts,
+  users,
+  warehouses,
+} from "@/db/schema";
+import { hashPassword } from "./auth";
+import { toISODate } from "./money";
+import { allocateReference } from "./numbering";
+import { provisionOrganization } from "./org-setup";
+import {
+  convertQuoteToInvoice,
+  createPosSale,
+  issueInvoice,
+  issueQuote,
+  openCashSession,
+  recordPayment,
+  recordStockMovement,
+  saveInvoice,
+  savePurchaseInvoice,
+  saveQuote,
+  setQuoteStatus,
+  issuePurchaseInvoice,
+  recordSupplierPayment,
+  type DocLineInput,
+} from "./services";
+
+export const DEMO_EMAIL = "demo@guinsass.app";
+export const DEMO_PASSWORD = "demo1234";
+
+function isoDays(offset: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + offset);
+  return toISODate(d);
+}
+
+function atNoon(offset: number): Date {
+  return new Date(`${isoDays(offset)}T12:00:00`);
+}
+
+export async function ensureDemoAccount(): Promise<{ userId: string; organizationId: string }> {
+  await dbReady;
+
+  const [existingUser] = await db.select().from(users).where(eq(users.email, DEMO_EMAIL)).limit(1);
+  if (existingUser) {
+    const [membership] = await db.select().from(memberships).where(eq(memberships.userId, existingUser.id)).limit(1);
+    if (membership) return { userId: existingUser.id, organizationId: membership.organizationId };
+    await db.delete(users).where(eq(users.id, existingUser.id));
+  }
+
+  let userId = "";
+  let organizationId = "";
+
+  await db.transaction(async (tx) => {
+    /* ------------------------------ Compte démo ----------------------------- */
+    const [user] = await tx
+      .insert(users)
+      .values({ name: "Awa Diop", email: DEMO_EMAIL, passwordHash: hashPassword(DEMO_PASSWORD) })
+      .returning();
+    userId = user.id;
+
+    const org = await provisionOrganization(tx, {
+      name: "Sahel Distribution SARL",
+      countryCode: "SN",
+      baseCurrency: "XOF",
+      ownerUserId: user.id,
+      email: "contact@sahel-distribution.demo",
+    });
+    organizationId = org.id;
+
+    await tx
+      .update(organizations)
+      .set({
+        legalForm: "SARL",
+        tradeRegister: "SN-DKR-2024-B-1234",
+        taxId: "NINEA 0045678901",
+        phone: "+221 33 800 00 00",
+        address: "42, avenue Léopold Sédar Senghor",
+        city: "Dakar",
+      })
+      .where(eq(organizations.id, org.id));
+
+    /* ------------------------------- Trésorerie ----------------------------- */
+    const cashAccount = await tx
+      .select()
+      .from(treasuryAccounts)
+      .where(and(eq(treasuryAccounts.organizationId, org.id), eq(treasuryAccounts.type, "cash")))
+      .limit(1);
+
+    const bankRef = await allocateReference(tx, org.id, "treasury_bank");
+    const [bank] = await tx
+      .insert(treasuryAccounts)
+      .values({
+        organizationId: org.id,
+        reference: bankRef,
+        name: "Banque Atlantique — Compte courant",
+        type: "bank",
+        bankName: "Banque Atlantique",
+        accountNumber: "SN08 ATLA 0001 2345 6789 0123",
+        currency: "XOF",
+        openingBalance: 850_000,
+        openingDate: isoDays(-60),
+        isDefault: false,
+      })
+      .returning();
+
+    const mobileRef = await allocateReference(tx, org.id, "treasury_mobile");
+    await tx.insert(treasuryAccounts).values({
+      organizationId: org.id,
+      reference: mobileRef,
+      name: "Orange Money — Caisse mobile",
+      type: "mobile_money",
+      bankName: "Orange Money",
+      accountNumber: "77 123 45 67",
+      currency: "XOF",
+      openingBalance: 120_000,
+      openingDate: isoDays(-45),
+    });
+
+    /* -------------------------------- Fournisseurs ------------------------------ */
+    const supplierRows = [
+      {
+        name: "Suppliers Limited",
+        contactName: "Marie Konaté",
+        email: "contact@suppliers-sn.demo",
+        phone: "+221 33 860 00 00",
+        address: "15, rue Hassan II, Plateau, Dakar",
+        city: "Dakar",
+        tradeRegister: "SN-DKR-2023-A-0567",
+        taxId: "NINEA 0078901234",
+        paymentTermsDays: 30,
+      },
+      {
+        name: "Global Trading SA",
+        contactName: "Jean-Michel Kébé",
+        email: "achats@globaltd.demo",
+        phone: "+221 77 123 45 00",
+        address: "22, avenue de la Libération, Grand Dakar",
+        city: "Dakar",
+        tradeRegister: "SN-DKR-2022-B-0890",
+        taxId: "NINEA 0089012345",
+        paymentTermsDays: 45,
+      },
+      {
+        name: "Bio Food Distribution",
+        contactName: "Sokhna Badiane",
+        email: "bonjour@biofood.demo",
+        phone: "+221 33 830 00 01",
+        address: "8, route de Rufisque, Yoff, Dakar",
+        city: "Dakar",
+        tradeRegister: "SN-DKR-2024-C-0123",
+        taxId: "NINEA 0098765432",
+        paymentTermsDays: 30,
+      },
+    ];
+
+    /* --------------------------------- Clients ------------------------------ */
+    const clientRows = [
+      {
+        name: "Épicerie Le Bon Prix",
+        contactName: "Fatou Ndiaye",
+        email: "contact@lebonprix.demo",
+        phone: "+221 77 123 45 01",
+        address: "12, rue 10 × 21, Médina",
+        city: "Dakar",
+        tradeRegister: "SN-DKR-2021-A-0456",
+        taxId: "NINEA 0012345678",
+        paymentTermsDays: 30,
+        creditLimit: 2_000_000,
+      },
+      {
+        name: "Restaurant Chez Awa",
+        contactName: "Awa Sow",
+        email: "awa@chezawa.demo",
+        phone: "+221 76 234 56 02",
+        address: "Route de Saly, Quartier Escale",
+        city: "Thiès",
+        tradeRegister: "SN-THS-2022-A-0789",
+        taxId: "NINEA 0023456789",
+        paymentTermsDays: 15,
+        creditLimit: 1_500_000,
+      },
+      {
+        name: "Hôtel Teranga",
+        contactName: "Moussa Ba",
+        email: "achats@hotel-teranga.demo",
+        phone: "+221 33 889 12 03",
+        address: "Corniche Ouest, Fann",
+        city: "Dakar",
+        tradeRegister: "SN-DKR-2019-B-0321",
+        taxId: "NINEA 0034567890",
+        paymentTermsDays: 30,
+        creditLimit: 5_000_000,
+      },
+      {
+        name: "Boutique Keur Massar",
+        contactName: "Aminata Fall",
+        email: "aminata.fall@keurmassar.demo",
+        phone: "+221 78 345 67 04",
+        address: "Marché de Keur Massar, allée 3",
+        city: "Dakar",
+        tradeRegister: "SN-DKR-2023-A-0912",
+        taxId: "NINEA 0045678901",
+        paymentTermsDays: 15,
+        creditLimit: 800_000,
+      },
+      {
+        name: "ONG Espoir Sahel",
+        contactName: "Claire Mendy",
+        email: "programmes@espoirsahel.demo",
+        phone: "+221 33 842 55 05",
+        address: "Sacré-Cœur 3, villa 145",
+        city: "Dakar",
+        taxId: "NINEA 0067890123",
+        paymentTermsDays: 45,
+        creditLimit: 10_000_000,
+      },
+    ];
+
+    const clientIds: Record<string, string> = {};
+    for (const c of clientRows) {
+      const reference = await allocateReference(tx, org.id, "client");
+      const [created] = await tx
+        .insert(clients)
+        .values({ organizationId: org.id, reference, currency: "XOF", countryCode: "SN", type: "company", ...c })
+        .returning({ id: clients.id });
+      clientIds[c.name] = created.id;
+    }
+    const leBonPrix = clientIds["Épicerie Le Bon Prix"];
+    const chezAwa = clientIds["Restaurant Chez Awa"];
+    const teranga = clientIds["Hôtel Teranga"];
+    const keurMassar = clientIds["Boutique Keur Massar"];
+    const ong = clientIds["ONG Espoir Sahel"];
+
+    /* ------------------------------ Factures fournisseur ------------------------------ */
+    // Facture fournisseur 1 : en brouillon
+    const fi1Id = await savePurchaseInvoice(tx, org.id, {
+      supplierId: suppliersLimited,
+      issueDate: isoDays(-30),
+      dueDate: isoDays(-15),
+      currency: "XOF",
+      notes: "Équipement de bureau - facture mensuelle.",
+      lines: [
+        { productId: riz, description: "Sac de riz parfumé 25 kg", quantity: 10, unitPrice: 18_500, taxRateBp: 0, discountPercent: 0 },
+        { productId: huile, description: "Huile végétale 5 L", quantity: 5, unitPrice: 9_500, taxRateBp: 1800, discountPercent: 0 },
+      ],
+    });
+    // Marquer comme émise (stock entré)
+    await issuePurchaseInvoice(tx, org.id, fi1Id.id, { warehouseId: principal.id });
+
+    // Facture fournisseur 2 : émise avec paiement partiel
+    const fi2Id = await savePurchaseInvoice(tx, org.id, {
+      supplierId: globalTrading,
+      issueDate: isoDays(-20),
+      dueDate: isoDays(-5),
+      currency: "XOF",
+      notes: "Matières premières diversifiées - janvier.",
+      lines: [
+        { productId: savon, description: "Savon de Marseille (carton de 12)", quantity: 20, unitPrice: 7_200, taxRateBp: 1800, discountPercent: 0 },
+        { productId: lait, description: "Lait en poudre 400 g", quantity: 30, unitPrice: 3_800, taxRateBp: 0, discountPercent: 0 },
+      ],
+    });
+    await issuePurchaseInvoice(tx, org.id, fi2Id.id, { warehouseId: principal.id });
+    // Paiement partiel
+    await recordSupplierPayment(tx, org.id, {
+      purchaseInvoiceId: fi2Id.id,
+      amount: 400_000,
+      method: "transfer",
+      treasuryAccountId: bank.id,
+      date: isoDays(-10),
+    });
+
+    // Facture fournisseur 3 : impayée / en cours
+    const fi3Id = await savePurchaseInvoice(tx, org.id, {
+      supplierId: bioFood,
+      issueDate: isoDays(-10),
+      dueDate: isoDays(5),
+      currency: "XOF",
+      notes: "Fruits et légers - commandes récurrentes.",
+      lines: [
+        { productId: sucre, description: "Sucre en morceaux 1 kg", quantity: 50, unitPrice: 1_200, taxRateBp: 1800, discountPercent: 0 },
+      ],
+    });
+    await issuePurchaseInvoice(tx, org.id, fi3Id.id, { warehouseId: principal.id });
+
+    /* --------------------------------- Clients ------------------------------ */
+    const leBonPrix = clientIds["Épicerie Le Bon Prix"];
+
+    /* -------------------------------- Produits ------------------------------ */
+    const productRows = [
+      { name: "Sac de riz parfumé 25 kg", type: "stockable", unit: "sac", salePrice: 18_500, costPrice: 15_000, taxRateBp: 0, trackStock: true, reorderPoint: "20", barcode: "3401000000011" },
+      { name: "Huile végétale 5 L", type: "stockable", unit: "bidon", salePrice: 9_500, costPrice: 7_800, taxRateBp: 1800, trackStock: true, reorderPoint: "15", barcode: "3401000000028" },
+      { name: "Savon de Marseille (carton de 12)", type: "stockable", unit: "carton", salePrice: 7_200, costPrice: 5_600, taxRateBp: 1800, trackStock: true, reorderPoint: "10", barcode: "3401000000035" },
+      { name: "Lait en poudre 400 g", type: "stockable", unit: "boîte", salePrice: 3_800, costPrice: 3_000, taxRateBp: 0, trackStock: true, reorderPoint: "30", barcode: "3401000000042" },
+      { name: "Sucre en morceaux 1 kg", type: "stockable", unit: "paquet", salePrice: 1_200, costPrice: 900, taxRateBp: 1800, trackStock: true, reorderPoint: "50", barcode: "3401000000059" },
+      { name: "Prestation de livraison", type: "service", unit: "course", salePrice: 5_000, costPrice: 0, taxRateBp: 1800, trackStock: false, reorderPoint: "0", barcode: null },
+      { name: "Conseil et installation", type: "service", unit: "heure", salePrice: 25_000, costPrice: 0, taxRateBp: 1800, trackStock: false, reorderPoint: "0", barcode: null },
+      { name: "Pack emballage cadeau", type: "service", unit: "unité", salePrice: 1_500, costPrice: 0, taxRateBp: 1800, trackStock: false, reorderPoint: "0", barcode: null },
+    ];
+
+    const productIds: Record<string, string> = {};
+    for (const p of productRows) {
+      const reference = await allocateReference(tx, org.id, "product");
+      const [created] = await tx
+        .insert(products)
+        .values({ organizationId: org.id, reference, ...p })
+        .returning({ id: products.id });
+      productIds[p.name] = created.id;
+    }
+    const riz = productIds["Sac de riz parfumé 25 kg"];
+    const huile = productIds["Huile végétale 5 L"];
+    const savon = productIds["Savon de Marseille (carton de 12)"];
+    const lait = productIds["Lait en poudre 400 g"];
+    const sucre = productIds["Sucre en morceaux 1 kg"];
+    const livraison = productIds["Prestation de livraison"];
+    const conseil = productIds["Conseil et installation"];
+    const pack = productIds["Pack emballage cadeau"];
+
+    /* -------------------------------- Fournisseurs ------------------------------ */
+    const supplierRows = [
+      {
+        name: "Suppliers Limited",
+        contactName: "Marie Konaté",
+        email: "contact@suppliers-sn.demo",
+        phone: "+221 33 860 00 00",
+        address: "15, rue Hassan II, Plateau, Dakar",
+        city: "Dakar",
+        tradeRegister: "SN-DKR-2023-A-0567",
+        taxId: "NINEA 0078901234",
+        paymentTermsDays: 30,
+      },
+      {
+        name: "Global Trading SA",
+        contactName: "Jean-Michel Kébé",
+        email: "achats@globaltd.demo",
+        phone: "+221 77 123 45 00",
+        address: "22, avenue de la Libération, Grand Dakar",
+        city: "Dakar",
+        tradeRegister: "SN-DKR-2022-B-0890",
+        taxId: "NINEA 0089012345",
+        paymentTermsDays: 45,
+      },
+      {
+        name: "Bio Food Distribution",
+        contactName: "Sokhna Badiane",
+        email: "bonjour@biofood.demo",
+        phone: "+221 33 830 00 01",
+        address: "8, route de Rufisque, Yoff, Dakar",
+        city: "Dakar",
+        tradeRegister: "SN-DKR-2024-C-0123",
+        taxId: "NINEA 0098765432",
+        paymentTermsDays: 30,
+      },
+    ];
+
+    const supplierIds: Record<string, string> = {};
+    for (const s of supplierRows) {
+      const reference = await allocateReference(tx, org.id, "supplier");
+      const [created] = await tx
+        .insert(suppliers)
+        .values({ organizationId: org.id, reference, name: s.name, ...(s.contactName && { contactName: s.contactName }), ...(s.email && { email: s.email }), ...(s.phone && { phone: s.phone }), ...(s.address && { address: s.address }), ...(s.city && { city: s.city }), ...(s.countryCode && { countryCode: s.countryCode }), ...(s.taxId && { taxId: s.taxId }), ...(s.tradeRegister && { tradeRegister: s.tradeRegister }), ...(s.paymentTermsDays && { paymentTermsDays: s.paymentTermsDays }) })
+        .returning({ id: suppliers.id });
+      supplierIds[s.name] = created.id;
+    }
+    const suppliersLimited = supplierIds["Suppliers Limited"];
+    const globalTrading = supplierIds["Global Trading SA"];
+    const bioFood = supplierIds["Bio Food Distribution"];
+
+    /* ------------------------------ Factures fournisseur ------------------------------ */
+    // Facture fournisseur 1 : en brouillon, puis émise avec entrée de stock
+    const fi1Id = await savePurchaseInvoice(tx, org.id, {
+      supplierId: suppliersLimited,
+      issueDate: isoDays(-30),
+      dueDate: isoDays(-15),
+      currency: "XOF",
+      notes: "Équipement de bureau - facture mensuelle.",
+      lines: [
+        { productId: riz, description: "Sac de riz parfumé 25 kg", quantity: 10, unitPrice: 18_500, taxRateBp: 0, discountPercent: 0 },
+        { productId: huile, description: "Huile végétale 5 L", quantity: 5, unitPrice: 9_500, taxRateBp: 1800, discountPercent: 0 },
+      ],
+    });
+    await issuePurchaseInvoice(tx, org.id, fi1Id.id, { warehouseId: principal.id });
+
+    // Facture fournisseur 2 : émise avec paiement partiel
+    const fi2Id = await savePurchaseInvoice(tx, org.id, {
+      supplierId: globalTrading,
+      issueDate: isoDays(-20),
+      dueDate: isoDays(-5),
+      currency: "XOF",
+      notes: "Matières premières diversifiées - janvier.",
+      lines: [
+        { productId: savon, description: "Savon de Marseille (carton de 12)", quantity: 20, unitPrice: 7_200, taxRateBp: 1800, discountPercent: 0 },
+        { productId: lait, description: "Lait en poudre 400 g", quantity: 30, unitPrice: 3_800, taxRateBp: 0, discountPercent: 0 },
+      ],
+    });
+    await issuePurchaseInvoice(tx, org.id, fi2Id.id, { warehouseId: principal.id });
+    // Paiement partiel
+    await recordSupplierPayment(tx, org.id, {
+      purchaseInvoiceId: fi2Id.id,
+      amount: 400_000,
+      method: "transfer",
+      treasuryAccountId: bank.id,
+      date: isoDays(-10),
+    });
+
+    // Facture fournisseur 3 : impayée / en cours
+    const fi3Id = await savePurchaseInvoice(tx, org.id, {
+      supplierId: bioFood,
+      issueDate: isoDays(-10),
+      dueDate: isoDays(5),
+      currency: "XOF",
+      notes: "Fruits et légers - commandes récurrentes.",
+      lines: [
+        { productId: sucre, description: "Sucre en morceaux 1 kg", quantity: 50, unitPrice: 1_200, taxRateBp: 1800, discountPercent: 0 },
+      ],
+    });
+    await issuePurchaseInvoice(tx, org.id, fi3Id.id, { warehouseId: principal.id });
+
+    /* --------------------------- Dépôts & stock initial --------------------- */
+    const [principal] = await tx
+      .select()
+      .from(warehouses)
+      .where(and(eq(warehouses.organizationId, org.id), eq(warehouses.isDefault, true)))
+      .limit(1);
+    const boutiqueRef = await allocateReference(tx, org.id, "warehouse");
+    const [boutique] = await tx
+      .insert(warehouses)
+      .values({ organizationId: org.id, reference: boutiqueRef, name: "Boutique Plateau", address: "Marché Kermel, Dakar" })
+      .returning();
+
+    const initialStock: Array<[string, string, number, number]> = [
+      [riz, principal.id, 120, 15_000],
+      [huile, principal.id, 60, 7_800],
+      [savon, principal.id, 40, 5_600],
+      [lait, principal.id, 45, 3_000],
+      [sucre, principal.id, 80, 900],
+      [riz, boutique.id, 20, 15_000],
+      [huile, boutique.id, 15, 7_800],
+      [savon, boutique.id, 10, 5_600],
+    ];
+    for (const [productId, warehouseId, quantity, unitCost] of initialStock) {
+      await recordStockMovement(tx, {
+        organizationId: org.id,
+        productId,
+        warehouseId,
+        quantity,
+        unitCost,
+        type: "in",
+        reason: "Stock initial",
+        sourceType: "manual",
+        occurredAt: atNoon(-50),
+        userId: user.id,
+      });
+    }
+
+    /* --------------------------------- Devis -------------------------------- */
+    const line = (productId: string, description: string, quantity: number, unit: string, unitPrice: number, taxRateBp: number): DocLineInput => ({
+      productId,
+      description,
+      quantity,
+      unit,
+      unitPrice,
+      taxRateBp,
+      discountPercent: 0,
+    });
+
+    // Devis accepté
+    const qAccepted = await saveQuote(tx, org.id, {
+      clientId: chezAwa,
+      issueDate: isoDays(-6),
+      validUntil: isoDays(24),
+      currency: "XOF",
+      clientReference: "BC-CHEZAWA-112",
+      notes: "Livraison sous 48 h après confirmation.",
+      terms: "Devis valable 30 jours. Paiement à 15 jours.",
+      lines: [
+        line(riz, "Sac de riz parfumé 25 kg", 25, "sac", 18_500, 0),
+        line(livraison, "Prestation de livraison", 5, "course", 5_000, 1800),
+      ],
+    });
+    await issueQuote(tx, org.id, qAccepted);
+    await setQuoteStatus(tx, org.id, qAccepted, "accepted");
+    await convertQuoteToInvoice(tx, org.id, qAccepted);
+
+    // Devis envoyé
+    const qSent = await saveQuote(tx, org.id, {
+      clientId: ong,
+      issueDate: isoDays(-3),
+      validUntil: isoDays(27),
+      currency: "XOF",
+      clientReference: "DEM-ONG-2026-045",
+      notes: "Formation de 2 jours sur site, jusqu'à 10 participants.",
+      terms: "Devis valable 30 jours. Paiement à 45 jours fin de mois.",
+      lines: [line(conseil, "Conseil et installation", 8, "heure", 25_000, 1800)],
+    });
+    await issueQuote(tx, org.id, qSent);
+
+    // Devis brouillon
+    await saveQuote(tx, org.id, {
+      clientId: teranga,
+      issueDate: isoDays(0),
+      validUntil: isoDays(30),
+      currency: "XOF",
+      clientReference: "",
+      notes: "Offre pour le réapprovisionnement du minibar.",
+      terms: "Devis valable 30 jours.",
+      lines: [
+        line(riz, "Sac de riz parfumé 25 kg", 50, "sac", 18_500, 0),
+        line(huile, "Huile végétale 5 L", 30, "bidon", 9_500, 1800),
+      ],
+    });
+
+    /* ------------------------------- Factures ------------------------------- */
+    async function makeInvoice(opts: {
+      clientId: string;
+      issueDate: string;
+      dueDate: string;
+      lines: DocLineInput[];
+      notes?: string;
+      clientReference?: string;
+      payments?: Array<{ amount: number; method: string; accountId: string; date: string }>;
+    }): Promise<{ id: string; reference: string }> {
+      const id = await saveInvoice(tx, org.id, {
+        clientId: opts.clientId,
+        issueDate: opts.issueDate,
+        dueDate: opts.dueDate,
+        currency: "XOF",
+        notes: opts.notes ?? null,
+        clientReference: opts.clientReference ?? null,
+        terms: "Paiement par virement ou Mobile Money. Pénalités de retard : 1 % par mois.",
+        lines: opts.lines,
+      });
+      const reference = await issueInvoice(tx, org, id, {
+        occurredAt: new Date(`${opts.issueDate}T10:00:00`),
+        userId: user.id,
+      });
+      for (const p of opts.payments ?? []) {
+        await recordPayment(tx, org.id, {
+          invoiceId: id,
+          amount: p.amount,
+          method: p.method,
+          treasuryAccountId: p.accountId,
+          date: p.date,
+          referenceDate: new Date(`${p.date}T11:00:00`),
+          userId: user.id,
+        });
+      }
+      return { id, reference };
+    }
+
+    // Historique (pour le graphique de chiffre d'affaires)
+    await makeInvoice({
+      clientId: ong,
+      issueDate: isoDays(-140),
+      dueDate: isoDays(-110),
+      lines: [line(conseil, "Conseil et installation", 12, "heure", 25_000, 1800)],
+      payments: [{ amount: 354_000, method: "transfer", accountId: bank.id, date: isoDays(-115) }],
+    });
+    await makeInvoice({
+      clientId: teranga,
+      issueDate: isoDays(-100),
+      dueDate: isoDays(-70),
+      lines: [
+        line(conseil, "Conseil et installation", 10, "heure", 25_000, 1800),
+        line(livraison, "Prestation de livraison", 4, "course", 5_000, 1800),
+      ],
+      payments: [{ amount: 318_600, method: "transfer", accountId: bank.id, date: isoDays(-75) }],
+    });
+    await makeInvoice({
+      clientId: leBonPrix,
+      issueDate: isoDays(-70),
+      dueDate: isoDays(-40),
+      lines: [line(livraison, "Prestation de livraison", 6, "course", 5_000, 1800)],
+      payments: [{ amount: 35_400, method: "transfer", accountId: bank.id, date: isoDays(-45) }],
+    });
+    await makeInvoice({
+      clientId: ong,
+      issueDate: isoDays(-40),
+      dueDate: isoDays(-10),
+      lines: [line(conseil, "Conseil et installation", 6, "heure", 25_000, 1800)],
+      payments: [{ amount: 177_000, method: "transfer", accountId: bank.id, date: isoDays(-12) }],
+    });
+
+    // Facture partiellement payée et en retard
+    await makeInvoice({
+      clientId: teranga,
+      issueDate: isoDays(-45),
+      dueDate: isoDays(-15),
+      clientReference: "BC-TERANGA-221",
+      notes: "Réapprovisionnement mensuel — octobre.",
+      lines: [
+        line(riz, "Sac de riz parfumé 25 kg", 20, "sac", 18_500, 0),
+        line(huile, "Huile végétale 5 L", 10, "bidon", 9_500, 1800),
+      ],
+      payments: [{ amount: 200_000, method: "transfer", accountId: bank.id, date: isoDays(-20) }],
+    });
+
+    // Facture payée
+    await makeInvoice({
+      clientId: leBonPrix,
+      issueDate: isoDays(-20),
+      dueDate: isoDays(10),
+      clientReference: "BC-LBP-0907",
+      lines: [
+        line(savon, "Savon de Marseille (carton de 12)", 15, "carton", 7_200, 1800),
+        line(sucre, "Sucre en morceaux 1 kg", 30, "paquet", 1_200, 1800),
+      ],
+      payments: [{ amount: 169_920, method: "transfer", accountId: bank.id, date: isoDays(-8) }],
+    });
+
+    // Facture envoyée, échéance proche
+    await makeInvoice({
+      clientId: chezAwa,
+      issueDate: isoDays(-12),
+      dueDate: isoDays(3),
+      lines: [
+        line(riz, "Sac de riz parfumé 25 kg", 5, "sac", 18_500, 0),
+        line(huile, "Huile végétale 5 L", 4, "bidon", 9_500, 1800),
+      ],
+    });
+
+    // Facture partielle en retard (petit client)
+    await makeInvoice({
+      clientId: keurMassar,
+      issueDate: isoDays(-35),
+      dueDate: isoDays(-5),
+      lines: [
+        line(lait, "Lait en poudre 400 g", 24, "boîte", 3_800, 0),
+        line(sucre, "Sucre en morceaux 1 kg", 20, "paquet", 1_200, 1800),
+      ],
+      payments: [{ amount: 50_000, method: "cash", accountId: cashAccount[0].id, date: isoDays(-30) }],
+    });
+
+    // Facture ONG non payée
+    await makeInvoice({
+      clientId: ong,
+      issueDate: isoDays(-1),
+      dueDate: isoDays(44),
+      clientReference: "BC-ONG-2026-118",
+      lines: [
+        line(conseil, "Conseil et installation", 3, "heure", 25_000, 1800),
+        line(livraison, "Prestation de livraison", 2, "course", 5_000, 1800),
+      ],
+    });
+
+    // Brouillon
+    await saveInvoice(tx, org.id, {
+      clientId: leBonPrix,
+      issueDate: isoDays(0),
+      dueDate: isoDays(30),
+      currency: "XOF",
+      notes: "Commande en préparation.",
+      lines: [line(pack, "Pack emballage cadeau", 10, "unité", 1_500, 1800)],
+    });
+
+    /* ------------------------------ Caisse / POS ---------------------------- */
+    const session = await openCashSession(tx, org, {
+      treasuryAccountId: cashAccount[0].id,
+      openingFloat: 50_000,
+      userId: user.id,
+    });
+    await createPosSale(tx, org, {
+      sessionId: session.id,
+      lines: [
+        { productId: riz, quantity: 2 },
+        { productId: savon, quantity: 2 },
+      ],
+      paymentMethod: "cash",
+      amountReceived: 60_000,
+      userId: user.id,
+      warehouseId: principal.id,
+    });
+
+    /* --------------------------- Journal d'activité ------------------------- */
+    await tx.insert(activityLogs).values([
+      { organizationId: org.id, userId: user.id, action: "organization.created", summary: "Espace Sahel Distribution SARL créé" },
+      { organizationId: org.id, userId: user.id, action: "quote.accepted", entityType: "quote", summary: "Devis accepté par Restaurant Chez Awa", reference: "DEV" },
+      { organizationId: org.id, userId: user.id, action: "invoice.issued", entityType: "invoice", summary: "Facture émise pour ONG Espoir Sahel", reference: "FAC" },
+    ]);
+  })
+
+  /* -------------------------------- Produits ------------------------------ */
+    const productRows = [
+      { name: "Sac de riz parfumé 25 kg", type: "stockable", unit: "sac", salePrice: 18_500, costPrice: 15_000, taxRateBp: 0, trackStock: true, reorderPoint: "20", barcode: "3401000000011" },
+      { name: "Huile végétale 5 L", type: "stockable", unit: "bidon", salePrice: 9_500, costPrice: 7_800, taxRateBp: 1800, trackStock: true, reorderPoint: "15", barcode: "3401000000028" },
+      { name: "Savon de Marseille (carton de 12)", type: "stockable", unit: "carton", salePrice: 7_200, costPrice: 5_600, taxRateBp: 1800, trackStock: true, reorderPoint: "10", barcode: "3401000000035" },
+      { name: "Lait en poudre 400 g", type: "stockable", unit: "boîte", salePrice: 3_800, costPrice: 3_000, taxRateBp: 0, trackStock: true, reorderPoint: "30", barcode: "3401000000042" },
+      { name: "Sucre en morceaux 1 kg", type: "stockable", unit: "paquet", salePrice: 1_200, costPrice: 900, taxRateBp: 1800, trackStock: true, reorderPoint: "50", barcode: "3401000000059" },
+      { name: "Prestation de livraison", type: "service", unit: "course", salePrice: 5_000, costPrice: 0, taxRateBp: 1800, trackStock: false, reorderPoint: "0", barcode: null },
+      { name: "Conseil et installation", type: "service", unit: "heure", salePrice: 25_000, costPrice: 0, taxRateBp: 1800, trackStock: false, reorderPoint: "0", barcode: null },
+      { name: "Pack emballage cadeau", type: "service", unit: "unité", salePrice: 1_500, costPrice: 0, taxRateBp: 1800, trackStock: false, reorderPoint: "0", barcode: null },
+    ];
+
+/* ------------------------------ Factures fournisseur ------------------------------ */
+// Facture fournisseur 1 : brouillon, puis émise avec entrée de stock
+const fi1Id = await savePurchaseInvoice(tx, org.id, {
+  supplierId: suppliersLimited,
+  issueDate: isoDays(-30),
+  dueDate: isoDays(-15),
+  currency: "XOF",
+  notes: "Équipement de bureau - facture mensuelle.",
+  lines: [
+    { productId: riz, description: "Sac de riz parfumé 25 kg", quantity: 10, unitPrice: 18_500, taxRateBp: 0, discountPercent: 0 },
+    { productId: huile, description: "Huile végétale 5 L", quantity: 5, unitPrice: 9_500, taxRateBp: 1800, discountPercent: 0 },
+  ],
+});
+await issuePurchaseInvoice(tx, org.id, fi1Id.id, { warehouseId: principal.id });
+
+// Facture fournisseur 2 : émise avec paiement partiel
+const fi2Id = await savePurchaseInvoice(tx, org.id, {
+  supplierId: globalTrading,
+  issueDate: isoDays(-20),
+  dueDate: isoDays(-5),
+  currency: "XOF",
+  notes: "Matières premières diversifiées - janvier.",
+  lines: [
+    { productId: savon, description: "Savon de Marseille (carton de 12)", quantity: 20, unitPrice: 7_200, taxRateBp: 1800, discountPercent: 0 },
+    { productId: lait, description: "Lait en poudre 400 g", quantity: 30, unitPrice: 3_800, taxRateBp: 0, discountPercent: 0 },
+  ],
+});
+await issuePurchaseInvoice(tx, org.id, fi2Id.id, { warehouseId: principal.id });
+// Paiement partiel
+await recordSupplierPayment(tx, org.id, {
+  purchaseInvoiceId: fi2Id.id,
+  amount: 400_000,
+  method: "transfer",
+  treasuryAccountId: bank.id,
+  date: isoDays(-10),
+});
+
+// Facture fournisseur 3 : impayée / en cours
+const fi3Id = await savePurchaseInvoice(tx, org.id, {
+  supplierId: bioFood,
+  issueDate: isoDays(-10),
+  dueDate: isoDays(5),
+  currency: "XOF",
+  notes: "Fruits et légers - commandes récurrentes.",
+  lines: [
+    { productId: sucre, description: "Sucre en morceaux 1 kg", quantity: 50, unitPrice: 1_200, taxRateBp: 1800, discountPercent: 0 },
+  ],
+});
+await issuePurchaseInvoice(tx, org.id, fi3Id.id, { warehouseId: principal.id });
+
+/* --------------------------- Journal d'activité ------------------------- */
+    await tx.insert(activityLogs).values([
+      { organizationId: org.id, userId: user.id, action: "organization.created", summary: "Espace Sahel Distribution SARL créé" },
+      { organizationId: org.id, userId: user.id, action: "quote.accepted", entityType: "quote", summary: "Devis accepté par Restaurant Chez Awa", reference: "DEV" },
+      { organizationId: org.id, userId: user.id, action: "invoice.issued", entityType: "invoice", summary: "Facture émise pour ONG Espoir Sahel", reference: "FAC" },
+    ]);
+  });
+
+  return { userId, organizationId };
+}
+
+export async function resetDemoData(): Promise<void> {
+  await dbReady;
+  const [existingUser] = await db.select().from(users).where(eq(users.email, DEMO_EMAIL)).limit(1);
+  if (existingUser) {
+    await db.delete(users).where(eq(users.id, existingUser.id));
+  }
+  await ensureDemoAccount();
+}
